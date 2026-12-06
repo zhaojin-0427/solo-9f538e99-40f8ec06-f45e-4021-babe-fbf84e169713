@@ -28,6 +28,7 @@ from .models import (
     GapIssue,
     LicenseCreate,
     LicenseOut,
+    LicenseRecord,
     SlotChoiceOut,
     VoidedLicenseOut,
 )
@@ -187,8 +188,16 @@ def create_approval(payload: ApprovalCreate, request: Request) -> ApprovalRespon
 
 @app.get("/approvals", response_model=list[ApprovalStatusResponse], tags=["展期核准"])
 def list_approvals(request: Request) -> list[ApprovalStatusResponse]:
+    """列出全部核准单，并按同一时点的已入账许可逐单给出有效状态与缺口。
+
+    整次查询只取一个 SQLite 读快照（核准单 + 有效许可同一事务读取），
+    所有单都按这同一批许可复核：即便逐单复核期间馆员补录或作废了许可，
+    同一份清单里两张同馆、同图、同展期的单也不会一张有效、一张失效。
+    若许可恰在查询途中变化，本接口返回的是该快照读到的完整结果。
+    """
     repo = get_repo(request)
-    return [_build_status(repo, order) for order in repo.list_approvals()]
+    orders, licenses = repo.load_recheck_view()
+    return [_build_status_response(repo, order, licenses) for order in orders]
 
 
 @app.get(
@@ -198,19 +207,25 @@ def list_approvals(request: Request) -> list[ApprovalStatusResponse]:
     responses={404: {"description": "单号不存在"}},
 )
 def get_approval(order_id: str, request: Request) -> ApprovalStatusResponse:
-    """凭原单号查原排期，并按当前许可复核状态。
+    """凭原单号查原排期，并按当前许可的同一时点快照复核状态。
 
     覆盖齐全时原单有效（status=valid）；缺许可则列出馆、图和缺失日期
-    （status=invalid）。
+    （status=invalid）。状态变化时状态与复核时间在同一条条件更新中一并
+    写回；若该行已被更新的查询按新许可改写，本次旧快照结果不会盖回去。
     """
     repo = get_repo(request)
-    record = repo.get_approval(order_id)
-    if record is None:
+    orders, licenses = repo.load_recheck_view(order_id)
+    if not orders:
         raise NotFoundError(f"核准单 {order_id} 不存在")
-    return _build_status(repo, record)
+    return _build_status_response(repo, orders[0], licenses)
 
 
-def _build_status(repo: Repository, record: dict[str, Any]) -> ApprovalStatusResponse:
+def _build_status_response(
+    repo: Repository,
+    record: dict[str, Any],
+    licenses: list[LicenseRecord],
+) -> ApprovalStatusResponse:
+    """用给定许可快照复核一单，并在状态变化时安全写回状态与复核时间。"""
     plan = record["plan"]
     choices = [
         SlotChoice(
@@ -223,13 +238,13 @@ def _build_status(repo: Repository, record: dict[str, Any]) -> ApprovalStatusRes
     opening = date.fromisoformat(plan["opening_date"])
     closing = date.fromisoformat(plan["closing_date"])
 
-    # 始终基于“当前有效许可”复核；许可快照只用于留痕。
+    # 始终基于“本次查询快照中的当前有效许可”复核；入账快照只用于留痕。
     issues_raw = find_gaps_for_plan(
         gallery_ids=record["request"]["gallery_ids"],
         choices=choices,
         opening_date=opening,
         closing_date=closing,
-        licenses=repo.active_licenses(),
+        licenses=licenses,
     )
     issues = [
         GapIssue(
@@ -241,10 +256,22 @@ def _build_status(repo: Repository, record: dict[str, Any]) -> ApprovalStatusRes
         for item in issues_raw
     ]
     current_status = "valid" if not issues else "invalid"
+
     if current_status != record["status"]:
-        checked_at = repo.update_approval_status(
-            order_id=record["order_id"], status=current_status
+        # 乐观锁写回：仅当行仍停留在本快照读到的版本
+        # （status + last_checked_at 均未被其他复核改写）时才更新。
+        # 返回 None 说明已有更新的查询按新账写回：放弃本次写回，
+        # 绝不用较早的旧结果覆盖新状态。
+        checked_at = repo.compare_and_update_approval_status(
+            record["order_id"],
+            expected_status=record["status"],
+            expected_checked_at=record["last_checked_at"],
+            status=current_status,
         )
+        if checked_at is None:
+            # 写回竞争失败：响应仍交付本快照算出的完整结果，
+            # last_checked_at 沿用快照行版本时间（与本响应的评估时点一致）。
+            checked_at = record["last_checked_at"]
     else:
         checked_at = record["last_checked_at"]
 

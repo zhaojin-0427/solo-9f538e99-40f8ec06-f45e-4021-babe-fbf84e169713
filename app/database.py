@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,8 +40,6 @@ class Repository:
     # 连接与建表
     # ------------------------------------------------------------------
     def _connect(self):
-        import sqlite3
-
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -75,6 +75,30 @@ class Repository:
                 );
                 """
             )
+
+    @contextmanager
+    def _read_snapshot(self):
+        """在单个只读事务中取一个同一时点的 SQLite 快照。
+
+        WAL 模式下，一个读事务内的所有 SELECT 看到同一个已提交视图：
+        即便复核循环进行期间别的连接补录/作废了许可，本事务读到的
+        核准单与许可仍属于同一时点，一次清单查询不会把两张相同的单
+        复核成不同状态。
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            # 连接关闭前尽量回滚，避免遗留事务。
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # 许可
@@ -192,6 +216,34 @@ class Repository:
             ).fetchall()
         return [self._row_to_approval(row) for row in rows]
 
+    def load_recheck_view(
+        self, order_id: str | None = None
+    ) -> tuple[list[dict[str, Any]], list[LicenseRecord]]:
+        """按同一时点快照读出复核所需的核准单与有效许可。
+
+        * ``order_id is None``：``GET /approvals`` 清单，一次读入全部核准单；
+        * 给出 ``order_id``：``GET /approvals/{order_id}`` 凭单号查询。
+
+        两张表在同一个只读事务里读取，返回的核准单与许可属于同一个已入账
+        时点；调用方据此逐单计算状态与缺口，中途的补录/作废不会渗入本次
+        评估（调用方也可选择按新账重查）。
+        """
+        with self._read_snapshot() as conn:
+            if order_id is None:
+                order_rows = conn.execute(
+                    "SELECT * FROM approvals ORDER BY scheduled_at, rowid"
+                ).fetchall()
+            else:
+                order_rows = conn.execute(
+                    "SELECT * FROM approvals WHERE order_id = ?", (order_id,)
+                ).fetchall()
+            license_rows = conn.execute(
+                "SELECT * FROM licenses WHERE voided = 0 ORDER BY id"
+            ).fetchall()
+            orders = [self._row_to_approval(row) for row in order_rows]
+            licenses = [self._row_to_license(row) for row in license_rows]
+        return orders, licenses
+
     def update_approval_status(
         self, order_id: str, status: str, checked_at: str | None = None
     ) -> str:
@@ -202,6 +254,46 @@ class Repository:
                 (status, checked_at, order_id),
             )
         return checked_at
+
+    def compare_and_update_approval_status(
+        self,
+        order_id: str,
+        *,
+        expected_status: str,
+        expected_checked_at: str,
+        status: str,
+    ) -> str | None:
+        """带乐观锁的状态写回：只在行仍等于快照版本时更新。
+
+        快照里读到的 ``(status, last_checked_at)`` 就是本次复核所依据的
+        行版本。若在快照之后、写回之前已有别的查询按更新的许可把该单
+        状态和复核时间一并改写，本 UPDATE 匹配 0 行并返回 ``None``——
+        较早的旧结果查询因此不能把新账写回的状态盖掉。
+
+        成功时返回新的 ``last_checked_at``；状态与复核时间在同一条
+        UPDATE 中一起落库。
+        """
+        checked_at = _utc_now_iso()
+        with self._write_lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE approvals
+                   SET status = ?, last_checked_at = ?
+                 WHERE order_id = ?
+                   AND status = ?
+                   AND last_checked_at = ?
+                """,
+                (
+                    status,
+                    checked_at,
+                    order_id,
+                    expected_status,
+                    expected_checked_at,
+                ),
+            )
+            if cursor.rowcount == 1:
+                return checked_at
+        return None
 
     @staticmethod
     def _row_to_approval(row) -> dict[str, Any]:

@@ -18,6 +18,14 @@
 7. **入账快照**：核准按入账时有效的许可办理，快照随单留存；查单时按**当前**有效许可复核。
 8. **许可可作废**：误录许可可作废（不物理删除）；作废后原排期不变，状态重新评估：
    覆盖齐全原单仍 `valid`，缺许可则 `invalid` 并列出馆、版位、图和缺失日期；补录许可后可恢复有效。
+9. **清单同一时点快照**：`GET /approvals` 在**一个 SQLite 只读事务**里同时读出全部核准单和当前有效许可，
+   整份清单的每一张单都按这同一时点的账本复核。逐单复核期间馆员仍可补录/作废许可，
+   但不会让同一份清单里两张同馆、同图、同展期的单一张 `valid`、一张 `invalid`；
+   若许可恰在查询途中变化，接口返回的是本次快照读到的完整结果（也可由调用方按新账重查）。
+10. **交错写回防旧结果盖新账**：清单查询与凭单号查询在状态改变时，把 `status` 与
+    `last_checked_at` 放在同一条**带版本守卫的条件更新**中写回（`status` 与
+    `last_checked_at` 仍等于快照读到的行版本才更新）。若该行已被更新的查询按新许可改写，
+    较早的旧结果查询匹配 0 行、放弃写回，不会用旧状态覆盖新账；响应仍交付本次快照的完整复核结果。
 
 ## 启动方式
 
@@ -48,7 +56,7 @@ uvicorn app.main:app --reload --port 8000
 | GET | `/licenses` | 许可列表（`include_voided=false` 只看有效） |
 | POST | `/licenses/{id}/void` | 作废误录许可，返回受影响单号 |
 | POST | `/approvals` | 提交核准申请并自动排期，回包单号/开幕日/选图 |
-| GET | `/approvals` | 全部核准单（含当前状态） |
+| GET | `/approvals` | 全部核准单（同一时点快照复核，含各单当前状态与缺口） |
 | GET | `/approvals/{order_id}` | 凭原单号查原排期与当前状态、缺许可明细 |
 | GET | `/health` | 健康检查 |
 
@@ -121,11 +129,12 @@ curl -s localhost:8000/approvals/ORD-XXXXXXXX-XXXXXX
 
 ```
 app/
-  main.py         # FastAPI 路由与错误处理
+  main.py         # FastAPI 路由与错误处理（清单/查单共用快照复核与守卫写回）
   scheduling.py   # 排期引擎：区间合并、缺口计算、择优排期、复核（纯函数）
-  database.py     # SQLite 存储：许可表、核准单表（含许可快照）
+  database.py     # SQLite 存储：许可表、核准单表（含许可快照、快照读、乐观锁写回）
   models.py       # Pydantic 请求/响应模型与校验
-tests/            # pytest：引擎单测 + API 端到端（21 个用例）
+tests/            # pytest：引擎单测 + API 端到端 + 交错并发回归（26 个用例）
+  test_recheck_interleaving.py  # 清单快照一致性、CAS 防回盖、多线程交错
 Dockerfile
 docker-compose.yml
 requirements.txt
@@ -134,6 +143,30 @@ requirements.txt
 ## 测试
 
 ```bash
-pip install pytest httpx
+pip install -r requirements.txt pytest httpx
 python -m pytest tests/ -q
 ```
+
+其中 `tests/test_recheck_interleaving.py` 专门覆盖本次修复：
+
+* 在清单第一单复核的计算钩子里并发作废许可，断言同一响应内两张相同单结论一致
+  （该用例在修复前的基线上会稳定复现 `valid`/`invalid` 拆分）；
+* 直接验证 SQLite 读快照的时点隔离；
+* 验证清单查询在状态变化时一并落库 `status` 与 `last_checked_at`；
+* 验证乐观锁条件更新拒绝较早的旧结果写回；
+* 多线程同时跑清单/凭单号查询/补录/作废，校验每份清单内双胞胎同结论、
+  无 5xx，停止写入后最终状态与当前许可复核收敛一致。
+
+## 本次 GET /approvals 修复要点
+
+* **根因**：旧实现先一次性读出全部核准单，随后在 `_build_status` 里**逐单**调用
+  `Repository.active_licenses()` 重读许可，且状态写回是无条件 `UPDATE`。
+  清单循环途中许可被作废/补录时，两张相同的单可能读到不同时点的账本而给出
+  不同状态；后执行的旧结果写回还可能盖掉更新查询已落库的新状态。
+* **修复**：`Repository.load_recheck_view()` 在单个 `BEGIN` 只读事务中同取
+  核准单与有效许可；`GET /approvals` 与 `GET /approvals/{order_id}` 共用
+  该快照与 `_build_status_response()`；状态翻转改用
+  `compare_and_update_approval_status()` 的版本守卫条件更新
+  （`status` + `last_checked_at` 双条件，`rowcount==1` 才算写回）。
+* **接口、请求/响应模型、SQLite 表结构与 compose 卷 `approval-data` 均未改变**，
+  旧库可直接挂载使用，无需迁移。
